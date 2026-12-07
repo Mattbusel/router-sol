@@ -1,0 +1,33 @@
+name: service-smoke
+on:
+  workflow_dispatch:
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --bin server
+      - name: quote through the running service
+        env:
+          JUPITER_API_KEY: ${{ secrets.JUPITER_API_KEY }}
+          RPC_RPS: "4"
+        run: |
+          ./target/release/server > server.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf localhost:8787/health && break; sleep 1; done
+          SOL=So11111111111111111111111111111111111111112
+          USDC=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
+          JUP=JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN
+          TAKER=9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM
+          mkdir -p out
+          curl -s "localhost:8787/quote?inputMint=$SOL&outputMint=$USDC&amount=1000000000" > out/route_only.json
+          curl -s "localhost:8787/quote?inputMint=$SOL&outputMint=$USDC&amount=10000000000&taker=$TAKER&feeAccountOwner=$TAKER" > out/sol_usdc_tx.json
+          curl -s "localhost:8787/quote?inputMint=$SOL&outputMint=$JUP&amount=5000000000&taker=$TAKER" > out/sol_jup_tx.json
+          for f in out/*.json; do echo "== $f"; jq -c '. as $o | del(.transaction) | .transaction_present = ($o.transaction != null)' $f 2>/dev/null || cat $f; done
+          cp server.log out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: service-smoke
+          path: out/

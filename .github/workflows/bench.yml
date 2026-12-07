@@ -1,0 +1,56 @@
+name: bench
+on:
+  workflow_dispatch:
+    inputs:
+      max_trades:
+        description: trades to run
+        default: "300"
+      sizes:
+        description: USD sizes
+        default: "100,1000,10000,100000,1000000"
+      classes:
+        description: token classes
+        default: "sol-stable,stable,major,trending,fresh"
+      max_legs:
+        default: "4"
+      rounds:
+        description: repeat the trade plan this many times
+        default: "1"
+      tag:
+        description: results file tag
+        default: "run"
+      minutes:
+        description: stop the benchmark after this many minutes (results so far are kept)
+        default: "300"
+      extra_env:
+        description: extra env, e.g. "JUP_EXEC=0 MIDS_OFF=1"
+        default: ""
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --bins
+      - name: run benchmark
+        env:
+          JUPITER_API_KEY: ${{ secrets.JUPITER_API_KEY }}
+          RPC_URL: ${{ secrets.RPC_URL }}
+          MAX_TRADES: ${{ inputs.max_trades }}
+          SIZES: ${{ inputs.sizes }}
+          CLASSES: ${{ inputs.classes }}
+          MAX_LEGS: ${{ inputs.max_legs }}
+          ROUNDS: ${{ inputs.rounds }}
+          OUT: bench/${{ inputs.tag }}.jsonl
+          RPC_RPS: "5"
+        run: env ${{ inputs.extra_env }} timeout ${{ inputs.minutes }}m ./target/release/bench 2>&1 | tee bench-${{ inputs.tag }}.log || true
+      - run: ./target/release/report bench/${{ inputs.tag }}.jsonl > bench/${{ inputs.tag }}.md || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ inputs.tag }}
+          path: |
+            bench/${{ inputs.tag }}.jsonl
+            bench/${{ inputs.tag }}.md
+            bench-${{ inputs.tag }}.log

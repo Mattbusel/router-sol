@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       max_trades:
-        description: trades to run
+        description: trades to run (per shard)
         default: "300"
       sizes:
         description: USD sizes
@@ -22,13 +22,23 @@ on:
       minutes:
         description: stop the benchmark after this many minutes (results so far are kept)
         default: "300"
+      shards:
+        description: 'parallel runners, JSON list, e.g. [1,2,3] (each has its own IP for the public RPC; the Jupiter key budget is split between them)'
+        default: "[1]"
+      jup_rps_total:
+        description: Jupiter requests per second across all shards (free key = 1/s, shared)
+        default: "0.8"
       extra_env:
-        description: extra env, e.g. "JUP_EXEC=0 MIDS_OFF=1"
+        description: extra env, e.g. "JUP_EXEC=0 MIDS_OFF=1" or "MODE=venuecheck"
         default: ""
 jobs:
   bench:
     runs-on: ubuntu-latest
     timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -43,14 +53,19 @@ jobs:
           CLASSES: ${{ inputs.classes }}
           MAX_LEGS: ${{ inputs.max_legs }}
           ROUNDS: ${{ inputs.rounds }}
-          OUT: bench/${{ inputs.tag }}.jsonl
+          SEED: ${{ matrix.shard }}
+          OUT: bench/${{ inputs.tag }}-${{ matrix.shard }}.jsonl
           RPC_RPS: "5"
-        run: env ${{ inputs.extra_env }} timeout ${{ inputs.minutes }}m ./target/release/bench 2>&1 | tee bench-${{ inputs.tag }}.log || true
-      - run: ./target/release/report bench/${{ inputs.tag }}.jsonl > bench/${{ inputs.tag }}.md || true
+        run: |
+          n=$(echo '${{ inputs.shards }}' | tr -cd ',' | wc -c); n=$((n + 1))
+          export JUP_RPS=$(python3 -c "print(round(${{ inputs.jup_rps_total }} / $n, 3))")
+          echo "shard ${{ matrix.shard }} of $n, JUP_RPS=$JUP_RPS"
+          env ${{ inputs.extra_env }} timeout ${{ inputs.minutes }}m ./target/release/bench 2>&1 | tee bench-${{ inputs.tag }}-${{ matrix.shard }}.log || true
+      - run: ./target/release/report bench/${{ inputs.tag }}-${{ matrix.shard }}.jsonl > bench/${{ inputs.tag }}-${{ matrix.shard }}.md || true
       - uses: actions/upload-artifact@v4
         with:
-          name: bench-${{ inputs.tag }}
+          name: bench-${{ inputs.tag }}-${{ matrix.shard }}
           path: |
-            bench/${{ inputs.tag }}.jsonl
-            bench/${{ inputs.tag }}.md
-            bench-${{ inputs.tag }}.log
+            bench/${{ inputs.tag }}-${{ matrix.shard }}.jsonl
+            bench/${{ inputs.tag }}-${{ matrix.shard }}.md
+            bench-${{ inputs.tag }}-${{ matrix.shard }}.log

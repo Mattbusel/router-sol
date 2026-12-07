@@ -311,6 +311,10 @@ impl Venue for Damm {
     fn clone_box(&self) -> Box<dyn Venue> {
         Box::new(self.clone())
     }
+    fn jup_swap(&self, _input: &Pubkey) -> Option<(Vec<u8>, bool)> {
+        // MeteoraDammV2WithRemainingAccounts: the swap accounts, then JUP6
+        Some((vec![108], true))
+    }
 }
 
 pub async fn discover(rpc: &Rpc, a: &Pubkey, b: &Pubkey) -> Result<Vec<Box<dyn Venue>>> {

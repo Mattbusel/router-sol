@@ -11,12 +11,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
+/// Jupiter's key is limited per 10-second window (x-ratelimit headers: 10 requests). A token bucket keeps
+/// the average at `rps` but lets a few requests go out together, so the competitor quotes for one trade
+/// are taken within a second of each other.
 #[derive(Clone)]
 pub struct Jupiter {
     http: reqwest::Client,
     key: Option<String>,
-    gate: Arc<Mutex<Instant>>,
-    gap: Duration,
+    gate: Arc<Mutex<(f64, Instant)>>,
+    rps: f64,
+    burst: f64,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -40,21 +44,40 @@ pub struct Build {
 
 impl Jupiter {
     pub fn new(key: Option<String>, rps: f64) -> Self {
+        Self::with_burst(key, rps, 1.0)
+    }
+
+    pub fn with_burst(key: Option<String>, rps: f64, burst: f64) -> Self {
         Jupiter {
             http: reqwest::Client::builder().timeout(Duration::from_secs(30)).gzip(true).user_agent("router-sol/0.1").build().unwrap(),
             key: key.filter(|k| !k.is_empty()),
-            gate: Arc::new(Mutex::new(Instant::now())),
-            gap: Duration::from_secs_f64(1.0 / rps.max(0.05)),
+            gate: Arc::new(Mutex::new((1.0, Instant::now()))),
+            rps: rps.max(0.05),
+            burst: burst.max(1.0),
         }
     }
 
     async fn pace(&self) {
-        let mut next = self.gate.lock().await;
-        let now = Instant::now();
-        if *next > now {
-            tokio::time::sleep(*next - now).await;
+        loop {
+            let mut g = self.gate.lock().await;
+            let now = Instant::now();
+            g.0 = (g.0 + (now - g.1).as_secs_f64() * self.rps).min(self.burst);
+            g.1 = now;
+            if g.0 >= 1.0 {
+                g.0 -= 1.0;
+                return;
+            }
+            let wait = Duration::from_secs_f64((1.0 - g.0) / self.rps);
+            drop(g);
+            tokio::time::sleep(wait).await;
         }
-        *next = Instant::now().max(*next) + self.gap;
+    }
+
+    /// After a 429: spend the bucket so this process backs off with the others sharing the key.
+    async fn drain(&self) {
+        let mut g = self.gate.lock().await;
+        g.0 = 0.0;
+        g.1 = Instant::now();
     }
 
     pub async fn get(&self, url: &str) -> Result<Value> {
@@ -78,6 +101,9 @@ impl Jupiter {
             let status = r.status();
             if status.as_u16() == 401 || status.as_u16() == 403 {
                 bail!("jupiter: HTTP {status} (API key refused; stopping, no other credentials tried)");
+            }
+            if status.as_u16() == 429 {
+                self.drain().await;
             }
             if status.as_u16() == 429 || status.is_server_error() {
                 let reset = r.headers().get("x-ratelimit-reset").and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok());

@@ -1,25 +1,26 @@
 //! Benchmark: for each trade, route with our engine, build the transaction from the venues' own
-//! instructions, simulate it against mainnet (sigVerify=false) as a wallet that really holds the input,
-//! and compare the simulated output with Jupiter Metis (/build), the Jupiter meta-aggregator (/order:
-//! Metis, JupiterZ RFQ, DFlow, OKX) and DFlow and OKX isolated through /order's excludeRouters.
-//! One JSON line per trade goes to $OUT (default bench/results.jsonl).
+//! instructions, simulate it against mainnet (sigVerify=false) as a fresh wallet funded by a wallet that
+//! really holds the input, and compare the simulated output with Jupiter Metis (/build), the Jupiter
+//! meta-aggregator (/order: Metis, JupiterZ RFQ, DFlow, OKX) and DFlow and OKX isolated through /order's
+//! excludeRouters. One JSON line per trade goes to $OUT (default bench/results.jsonl).
 //!
-//! Env: RPC_URL, RPC_RPS, JUPITER_API_KEY, JUP_RPS, MAX_TRADES, SIZES (usd, comma list), CLASSES,
-//! MIDS_OFF=1 (direct pools only), MAX_LEGS, SEED.
+//! Env: RPC_URL, RPC_RPS, JUPITER_API_KEY, JUP_RPS, JUP_BURST, MAX_TRADES, SIZES (usd, comma list), CLASSES,
+//! MIDS_OFF=1 (direct pools only), MAX_LEGS, ROUNDS, SEED, CHAIN=0 (no exact two-hop chaining),
+//! MODE=newpools | venuecheck.
 
 use anyhow::{anyhow, Result};
 use router_sol::compete::Jupiter;
-use router_sol::exec::{build, verify, BuildOpts};
+use router_sol::exec::{build, leg_step, verify, BuildOpts};
 use router_sol::pubkey::{ids, Pubkey};
-use router_sol::router::Router;
+use router_sol::router::{Leg, Route, Router};
 use router_sol::rpc::Rpc;
 use router_sol::state::Store;
 use router_sol::token::parse_token_account;
 use router_sol::tx::LookupTable;
 use router_sol::venues::jupexec::{self, JupStep};
-use router_sol::venues::Venue;
-use std::collections::HashMap;
+use router_sol::venues::{Ctx, Venue};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::time::Instant;
 
@@ -101,7 +102,7 @@ async fn token_whale(rpc: &Rpc, mint: &Pubkey, need: u64) -> Option<Wallet> {
 }
 
 /// Lookup tables that already hold a pool's accounts, found in the pool's recent transactions (cached per pool).
-async fn tables_for_pools(rpc: &Rpc, pools: &[Pubkey], seen: &mut std::collections::HashSet<Pubkey>, tables: &mut Vec<LookupTable>) {
+async fn tables_for_pools(rpc: &Rpc, pools: &[Pubkey], seen: &mut HashSet<Pubkey>, tables: &mut Vec<LookupTable>) {
     let mut keys: Vec<Pubkey> = vec![];
     for p in pools {
         if seen.insert(*p) {
@@ -139,7 +140,7 @@ fn fresh_user() -> Pubkey {
 }
 
 /// Move `amount` of `mint` from the real holder to the fresh wallet `u`.
-fn fund_ixs(payer: &Pubkey, holder: &Pubkey, holder_src: Option<Pubkey>, u: &Pubkey, mint: &Pubkey, ctx: &router_sol::venues::Ctx, amount: u64) -> Vec<router_sol::tx::Instruction> {
+fn fund_ixs(payer: &Pubkey, holder: &Pubkey, holder_src: Option<Pubkey>, u: &Pubkey, mint: &Pubkey, ctx: &Ctx, amount: u64) -> Vec<router_sol::tx::Instruction> {
     match holder_src {
         None => vec![router_sol::token::system_transfer(holder, u, amount + 10_000_000)],
         Some(src) => {
@@ -188,10 +189,43 @@ fn bps(ours: u64, theirs: u64) -> Option<f64> {
     Some((ours as f64 - theirs as f64) / theirs as f64 * 10_000.0)
 }
 
+/// Deterministic shuffle (xorshift), so a capped run still mixes sizes and directions.
+fn shuffle<T>(v: &mut [T], seed: u64) {
+    let mut x = seed | 1;
+    for i in (1..v.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+}
+
+/// Shared state across trades.
+struct Bench {
+    rpc: Rpc,
+    jup: Jupiter,
+    store: Store,
+    tables: Vec<LookupTable>,
+    alt_seen: HashSet<Pubkey>,
+    steps: HashMap<(Pubkey, Pubkey, Pubkey), JupStep>,
+    /// executor templates that failed sampling recently: key -> unix time
+    failed: HashMap<(Pubkey, Pubkey, Pubkey), u64>,
+    sol_wallet: Pubkey,
+    sol_lamports: u64,
+    mids: Vec<Pubkey>,
+    max_legs: usize,
+    use_jup_exec: bool,
+    chain: bool,
+}
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let rpc = Rpc::new(&env("RPC_URL", "https://api.mainnet-beta.solana.com"), env("RPC_RPS", "3").parse()?);
-    let jup = Jupiter::new(std::env::var("JUPITER_API_KEY").ok(), env("JUP_RPS", "0.9").parse()?);
+    let jup = Jupiter::with_burst(std::env::var("JUPITER_API_KEY").ok(), env("JUP_RPS", "0.9").parse()?, env("JUP_BURST", "4").parse()?);
     let out_path = env("OUT", "bench/results.jsonl");
     if let Some(dir) = std::path::Path::new(&out_path).parent() {
         std::fs::create_dir_all(dir)?;
@@ -202,13 +236,14 @@ async fn main() -> Result<()> {
     let classes = env("CLASSES", "sol-stable,stable,major,trending,fresh");
     let max_legs: usize = env("MAX_LEGS", "4").parse()?;
     let mids: Vec<Pubkey> = if env("MIDS_OFF", "0") == "1" { vec![] } else { vec![ids::WSOL, ids::USDC, ids::USDT] };
+    let seed: u64 = env("SEED", "7").parse()?;
 
     // ---- universe
     let mut toks: Vec<Tok> = vec![];
     if classes.contains("sol-stable") {
         toks.push(Tok { mint: ids::WSOL, symbol: "SOL".into(), class: "sol-stable", decimals: 9 });
     }
-    if classes.contains("stable") {
+    if classes.split(',').any(|c| c == "stable") {
         toks.push(Tok { mint: ids::USDT, symbol: "USDT".into(), class: "stable", decimals: 6 });
     }
     if classes.contains("major") {
@@ -216,7 +251,7 @@ async fn main() -> Result<()> {
             toks.push(Tok { mint: m.parse()?, symbol: s.to_string(), class: "major", decimals: 0 });
         }
     }
-    let known: std::collections::HashSet<String> = MAJORS.iter().map(|x| x.1.to_string()).collect();
+    let known: HashSet<String> = MAJORS.iter().map(|x| x.1.to_string()).collect();
     for (class, path, min_liq, take) in [("trending", "toptraded/24h?limit=40", 200_000.0, 14usize), ("fresh", "recent", 20_000.0, 10usize)] {
         if !classes.contains(class) {
             continue;
@@ -245,22 +280,35 @@ async fn main() -> Result<()> {
     let (sol_wallet, sol_lamports) = sol_whale(&rpc).await?;
     eprintln!("universe: {} tokens; SOL wallet {sol_wallet} holds {:.0} SOL", toks.len(), sol_lamports as f64 / 1e9);
 
-    let store = Store::new(rpc.clone());
-    if env("MODE", "") == "newpools" {
-        return newpools(&rpc, &jup, &store, sol_wallet, sol_lamports, &mids, max_legs, &mut out, prices.get(&ids::WSOL).copied().unwrap_or(0.0)).await;
+    let mut store = Store::new(rpc.clone());
+    store.max_pools_per_pair = env("MAX_POOLS", "12").parse()?;
+    let mut b = Bench {
+        rpc: rpc.clone(),
+        jup: jup.clone(),
+        store,
+        tables: vec![],
+        alt_seen: Default::default(),
+        steps: HashMap::new(),
+        failed: HashMap::new(),
+        sol_wallet,
+        sol_lamports,
+        mids: mids.clone(),
+        max_legs,
+        use_jup_exec: env("JUP_EXEC", "1") == "1",
+        chain: env("CHAIN", "1") == "1",
+    };
+    match env("MODE", "").as_str() {
+        "newpools" => return newpools(&mut b, &mut out, prices.get(&ids::WSOL).copied().unwrap_or(0.0)).await,
+        "venuecheck" => return venuecheck(&mut b, &mut out, &toks, &prices).await,
+        _ => {}
     }
-    let mut tables: Vec<LookupTable> = vec![];
-    let mut steps: HashMap<(Pubkey, Pubkey, Pubkey), JupStep> = HashMap::new();
-    let mut alt_seen: std::collections::HashSet<Pubkey> = Default::default();
-    let use_jup_exec = env("JUP_EXEC", "1") == "1";
-    let mut done = 0usize;
     let started = Instant::now();
 
-    // the trade plan: every token x base x direction x size, interleaved across tokens so a capped run
-    // still covers every class; ROUNDS repeats the whole plan later (different market state)
+    // the trade plan: every token x base x direction x size, shuffled per token so a capped run covers every
+    // size, interleaved across tokens so it covers every class; ROUNDS repeats the plan (other market state)
     let rounds: usize = env("ROUNDS", "1").parse()?;
     let mut per_tok: Vec<Vec<(Pubkey, Pubkey, f64)>> = vec![];
-    for t in &toks {
+    for (ti, t) in toks.iter().enumerate() {
         let bases: Vec<Pubkey> = match t.class {
             "sol-stable" => vec![ids::USDC, ids::USDT],
             "stable" => vec![ids::USDC],
@@ -273,6 +321,7 @@ async fn main() -> Result<()> {
                 v.push((t.mint, *base, *usd));
             }
         }
+        shuffle(&mut v, seed.wrapping_mul(1_000_003).wrapping_add(ti as u64 * 7919 + 1));
         per_tok.push(v);
     }
     let longest = per_tok.iter().map(|v| v.len()).max().unwrap_or(0);
@@ -287,10 +336,11 @@ async fn main() -> Result<()> {
         }
     }
     eprintln!("plan: {} trades ({} rounds)", plan.len().min(max_trades), rounds);
+    let mut done = 0usize;
     for (i, input, output, usd) in plan.into_iter().take(max_trades) {
         let t = &toks[i];
         let Some(px) = prices.get(&input).copied() else { continue };
-        let dec = if let Some(m) = store.mint(&input).await {
+        let dec = if let Some(m) = b.store.mint(&input).await {
             m.decimals
         } else {
             let (_, a) = rpc.get_multiple_accounts(&[input]).await?;
@@ -300,7 +350,7 @@ async fn main() -> Result<()> {
         if amount == 0 {
             continue;
         }
-        let rec = run_trade(&rpc, &jup, &store, &mut tables, &mut alt_seen, &mut steps, use_jup_exec, t, input, output, amount, usd, sol_wallet, sol_lamports, &mids, max_legs).await;
+        let rec = run_trade(&mut b, t, input, output, amount, usd).await;
         let line = match rec {
             Ok(v) => v,
             Err(e) => json!({"symbol": t.symbol, "class": t.class, "input": input, "output": output, "usd": usd, "amount_in": amount, "error": format!("{e:#}")}),
@@ -314,11 +364,10 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Brand-new pools: watch PumpSwap and Meteora DAMM v2 pool creations live (logsSubscribe) and quote each new token within
-/// seconds, against Jupiter's answers for the same trade.
-#[allow(clippy::too_many_arguments)]
-async fn newpools(rpc: &Rpc, jup: &Jupiter, store: &Store, sol_wallet: Pubkey, sol_lamports: u64, mids: &[Pubkey], max_legs: usize, out: &mut std::fs::File, sol_usd: f64) -> Result<()> {
-    use futures::{SinkExt, StreamExt};
+/// Brand-new pools: watch PumpSwap and Meteora DAMM v2 pool creations live (logsSubscribe) and quote each new
+/// token within seconds, against Jupiter's answers for the same trade.
+async fn newpools(b: &mut Bench, out: &mut std::fs::File, sol_usd: f64) -> Result<()> {
+    use futures::StreamExt;
     let wss = env("WSS_URL", "wss://api.mainnet-beta.solana.com");
     let minutes: u64 = env("WATCH_MINUTES", "60").parse()?;
     let max_pools: usize = env("NEW_MAX", "40").parse()?;
@@ -335,10 +384,7 @@ async fn newpools(rpc: &Rpc, jup: &Jupiter, store: &Store, sol_wallet: Pubkey, s
     }
     let mut ws = connect(&wss).await.ok_or_else(|| anyhow!("websocket connect failed"))?;
     let mut reconnects = 0u32;
-    let mut tables: Vec<LookupTable> = vec![];
-    let mut alt_seen: std::collections::HashSet<Pubkey> = Default::default();
-    let mut steps: HashMap<(Pubkey, Pubkey, Pubkey), JupStep> = HashMap::new();
-    let mut seen: std::collections::HashSet<Pubkey> = Default::default();
+    let mut seen: HashSet<Pubkey> = Default::default();
     let mut done = 0usize;
     while Instant::now() < deadline && seen.len() < max_pools {
         let msg = tokio::time::timeout(std::time::Duration::from_secs(90), ws.next()).await;
@@ -367,7 +413,7 @@ async fn newpools(rpc: &Rpc, jup: &Jupiter, store: &Store, sol_wallet: Pubkey, s
         }
         let Some(sig) = val["signature"].as_str() else { continue };
         let created = Instant::now();
-        let tx = rpc.call("getTransaction", json!([sig, {"encoding": "json", "maxSupportedTransactionVersion": 0, "commitment": "confirmed"}])).await;
+        let tx = b.rpc.call("getTransaction", json!([sig, {"encoding": "json", "maxSupportedTransactionVersion": 0, "commitment": "confirmed"}])).await;
         let Ok(tx) = tx else { continue };
         let mut mints: Vec<Pubkey> = tx["meta"]["postTokenBalances"].as_array().map(|a| a.iter().filter_map(|b| b["mint"].as_str().and_then(|m| m.parse().ok())).collect()).unwrap_or_default();
         mints.sort();
@@ -380,7 +426,7 @@ async fn newpools(rpc: &Rpc, jup: &Jupiter, store: &Store, sol_wallet: Pubkey, s
         let tok = Tok { mint: token, symbol: format!("new:{}", &token.to_string()[..6]), class: "brand-new", decimals: 0 };
         for usd in [100.0, 1000.0] {
             let amount = (usd / sol_usd.max(1.0) * 1e9) as u64;
-            let rec = run_trade(rpc, jup, store, &mut tables, &mut alt_seen, &mut steps, true, &tok, ids::WSOL, token, amount, usd, sol_wallet, sol_lamports, mids, max_legs).await;
+            let rec = run_trade(b, &tok, ids::WSOL, token, amount, usd).await;
             let mut line = match rec {
                 Ok(v) => v,
                 Err(e) => json!({"symbol": tok.symbol, "class": tok.class, "input": ids::WSOL, "output": token, "usd": usd, "amount_in": amount, "error": format!("{e:#}")}),
@@ -397,91 +443,139 @@ async fn newpools(rpc: &Rpc, jup: &Jupiter, store: &Store, sol_wallet: Pubkey, s
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_trade(
-    rpc: &Rpc,
-    jup: &Jupiter,
-    store: &Store,
-    tables: &mut Vec<LookupTable>,
-    alt_seen: &mut std::collections::HashSet<Pubkey>,
-    steps: &mut HashMap<(Pubkey, Pubkey, Pubkey), JupStep>,
-    use_jup_exec: bool,
-    t: &Tok,
-    input: Pubkey,
-    output: Pubkey,
-    amount: u64,
-    usd: f64,
-    sol_wallet: Pubkey,
-    sol_lamports: u64,
-    mids: &[Pubkey],
-    max_legs: usize,
-) -> Result<Value> {
+/// Metis's route, step by step, for diagnosis (which pools it used that we did not).
+fn metis_route(raw: &Value) -> Value {
+    json!(raw["routePlan"]
+        .as_array()
+        .map(|a| a
+            .iter()
+            .map(|p| json!({
+                "label": p["swapInfo"]["label"], "pool": p["swapInfo"]["ammKey"], "in": p["swapInfo"]["inputMint"], "out": p["swapInfo"]["outputMint"],
+                "in_amount": p["swapInfo"]["inAmount"], "out_amount": p["swapInfo"]["outAmount"],
+            }))
+            .collect::<Vec<_>>())
+        .unwrap_or_default())
+}
+
+/// For harvested steps on pools we also hold natively: does our own `route_v2` step encoding match Jupiter's?
+fn step_checks(harvested: &[JupStep], venues: &[Box<dyn Venue>], ctx: &Ctx) -> Vec<Value> {
+    let mut out = vec![];
+    for h in harvested {
+        let Some(v) = venues.iter().find(|v| v.address() == h.pool && v.as_jup().is_none()) else { continue };
+        let leg = Leg { venue: 0, label: v.label().into(), pool: h.pool, input: h.input, output: h.output, amount_in: 1_000_000, expected_out: 0, hop: 1 };
+        let Some(ours) = leg_step(v.as_ref(), &leg, ctx) else {
+            out.push(json!({"label": v.label(), "pool": h.pool, "theirs": jupexec::swap_name(&h.swap), "ours": null}));
+            continue;
+        };
+        let first_diff = ours.slice.iter().zip(&h.slice).position(|(a, b)| a.pubkey != b.pubkey || a.is_writable != b.is_writable);
+        out.push(json!({
+            "label": v.label(), "pool": h.pool, "theirs": jupexec::swap_name(&h.swap), "ours": jupexec::swap_name(&ours.swap),
+            "same_variant": h.swap.first() == ours.swap.first(), "len_theirs": h.slice.len(), "len_ours": ours.slice.len(),
+            "first_diff": first_diff,
+            "diff": first_diff.map(|i| json!([h.slice[i].pubkey, ours.slice[i].pubkey])),
+        }));
+    }
+    out
+}
+
+/// Build with up to `max_legs` legs; when the transaction does not fit, route again with fewer.
+fn build_fitting(venues: &[Box<dyn Venue>], ctx: &Ctx, route: &Route, opts: &BuildOpts, tables: &[LookupTable], bh: &[u8; 32], max_legs: usize, mids: &[Pubkey]) -> (Route, Result<router_sol::exec::Built>) {
+    let mut built = build(route, venues, ctx, opts, tables, bh);
+    let mut r2 = route.clone();
+    if built.is_ok() {
+        return (r2, built);
+    }
+    let mut tries: Vec<(usize, bool)> = (2..max_legs).rev().map(|l| (l, true)).collect();
+    tries.extend([(2, false), (1, false)]);
+    for (legs, use_mids) in tries {
+        let mut rr = Router::new(venues, ctx);
+        rr.max_legs = legs;
+        rr.max_side = 1;
+        if let Some(r) = rr.route(&route.input, &route.output, route.amount_in, if use_mids { mids } else { &[] }) {
+            let b = build(&r, venues, ctx, opts, tables, bh);
+            if b.is_ok() {
+                return (r, b);
+            }
+            r2 = r;
+            built = b;
+        }
+    }
+    (r2, built)
+}
+
+async fn run_trade(b: &mut Bench, t: &Tok, input: Pubkey, output: Pubkey, amount: u64, usd: f64) -> Result<Value> {
+    let rpc = b.rpc.clone();
+    let jup = b.jup.clone();
+    let mids = b.mids.clone();
     // the wallet that really holds the input; the route itself runs as a fresh wallet it funds
     let (holder, holder_src) = if input == ids::WSOL {
-        if amount + 50_000_000 > sol_lamports {
+        if amount + 50_000_000 > b.sol_lamports {
             return Err(anyhow!("no SOL wallet large enough"));
         }
-        (sol_wallet, None)
+        (b.sol_wallet, None)
     } else {
-        let w = token_whale(rpc, &input, amount.saturating_add(amount / 20)).await.ok_or_else(|| anyhow!("no holder with enough {}", input))?;
+        let w = token_whale(&rpc, &input, amount.saturating_add(amount / 20)).await.ok_or_else(|| anyhow!("no holder with enough {}", input))?;
         (w.owner, Some(w.token_account))
     };
     let user = fresh_user();
 
-    // competitors first (Jupiter is rate limited; our state is read right after, so ours is the fresher)
-    let jb = jup.build(&input, &output, amount, &sol_wallet).await;
-    if let Ok(b) = &jb {
-        for lt in &b.tables {
-            if !tables.iter().any(|x| x.key == lt.key) {
-                tables.push(lt.clone());
-            }
-        }
-        if tables.len() > 400 {
-            tables.drain(0..tables.len() - 400);
-        }
-    }
-
+    // Metis first: its answer carries the lookup tables and the prop-AMM pools (our executor templates)
+    let jb = jup.build(&input, &output, amount, &b.sol_wallet).await;
+    let mut harvest_err: Option<String> = None;
     let mut fresh: Vec<(Pubkey, Pubkey, Pubkey)> = vec![];
-    if use_jup_exec {
-        if let Ok(b) = &jb {
-            match jupexec::harvest(rpc, &b.raw, &sol_wallet).await {
-                Ok(hs) => {
-                    for h in hs {
-                        fresh.push(h.key());
-                        steps.insert(h.key(), h);
-                    }
-                }
-                Err(e) => eprintln!("harvest: {e:#}"),
+    let mut harvested: Vec<JupStep> = vec![];
+    if let Ok(jbv) = &jb {
+        for lt in &jbv.tables {
+            if !b.tables.iter().any(|x| x.key == lt.key) {
+                b.tables.push(lt.clone());
             }
+        }
+        if b.tables.len() > 400 {
+            let n = b.tables.len() - 400;
+            b.tables.drain(0..n);
+        }
+        match jupexec::harvest(&rpc, &jbv.raw, &b.sol_wallet).await {
+            Ok(hs) => {
+                for h in hs {
+                    fresh.push(h.key());
+                    harvested.push(h.clone());
+                    b.steps.insert(h.key(), h);
+                }
+            }
+            Err(e) => harvest_err = Some(format!("{e:#}")),
         }
     }
 
     let t0 = Instant::now();
-    let (native, ctx) = store.snapshot(&input, &output, mids).await?;
+    let (native, ctx) = b.store.snapshot(&input, &output, &mids).await?;
     let fetch_ms = t0.elapsed().as_millis() as u64;
-    let native_pools: std::collections::HashSet<Pubkey> = native.iter().map(|v| v.address()).collect();
+    let native_pools: HashSet<Pubkey> = native.iter().map(|v| v.address()).collect();
+    let checks = step_checks(&harvested, &native, &ctx);
     let src: Option<Pubkey> = holder_src.map(|_| router_sol::pubkey::ata(&user, &input, &ctx.token_program(&input)));
     let mut venues: Vec<Box<dyn Venue>> = native;
     let mut sampled = vec![];
-    if use_jup_exec {
-        // executor venues for this trade's pairs, freshest harvest first
+    if b.use_jup_exec {
+        // executor venues for this trade's pairs: this trade's Metis pools first, then earlier harvests;
+        // skip templates that failed sampling in the last 10 minutes
         let mut pairs = vec![(input, output)];
-        for m in mids {
+        for m in &mids {
             if *m != input && *m != output {
                 pairs.push((input, *m));
                 pairs.push((*m, output));
             }
         }
-        let mut cand: Vec<(Pubkey, Pubkey, Pubkey)> = steps.keys().filter(|k| pairs.contains(&(k.1, k.2)) && !native_pools.contains(&k.0)).cloned().collect();
-        cand.sort_by_key(|k| (!fresh.contains(k), k.1 != input));
-        cand.truncate(env("JUP_EXEC_MAX", "6").parse().unwrap_or(6));
+        let now = now_s();
+        b.failed.retain(|_, t| now.saturating_sub(*t) < 600);
+        let mut cand: Vec<(Pubkey, Pubkey, Pubkey)> = b.steps.keys().filter(|k| pairs.contains(&(k.1, k.2)) && !native_pools.contains(&k.0) && !b.failed.contains_key(k)).cloned().collect();
+        cand.sort_by_key(|k| (!fresh.contains(k), k.1 != input, k.0));
+        cand.truncate(env("JUP_EXEC_MAX", "8").parse().unwrap_or(8));
         let (bh, _) = rpc.latest_blockhash().await?;
         let est_mid: HashMap<Pubkey, u64> = {
             let nr = Router::new(&venues, &ctx);
             mids.iter().filter(|m| **m != input).filter_map(|m| nr.route(&input, m, amount, &[]).map(|r| (*m, r.expected_out))).collect()
         };
         for k in cand {
-            let mut st = steps[&k].clone();
+            let mut st = b.steps[&k].clone();
             let (h, h_src, base) = if st.input == input {
                 (holder, holder_src, amount)
             } else {
@@ -491,9 +585,9 @@ async fn run_trade(
                     continue;
                 }
                 if st.input == ids::WSOL {
-                    (sol_wallet, None, est)
+                    (b.sol_wallet, None, est)
                 } else {
-                    match token_whale(rpc, &st.input, est * 3 / 2 + est / 20).await {
+                    match token_whale(&rpc, &st.input, est * 3 / 2 + est / 20).await {
                         Some(w) => (w.owner, Some(w.token_account), est),
                         None => continue,
                     }
@@ -502,22 +596,30 @@ async fn run_trade(
             let fracs: &[f64] = if st.input == input { &[0.1, 0.3, 0.6, 1.0] } else { &[0.25, 0.6, 1.0, 1.4] };
             let sizes: Vec<u64> = fracs.iter().map(|f| ((base as f64) * f) as u64).filter(|x| *x > 0).collect();
             let u = fresh_user();
-            let pre = fund_ixs(&sol_wallet, &h, h_src, &u, &st.input, &ctx, sizes.last().copied().unwrap_or(0));
+            let pre = fund_ixs(&b.sol_wallet, &h, h_src, &u, &st.input, &ctx, sizes.last().copied().unwrap_or(0));
             let u_src = h_src.map(|_| router_sol::pubkey::ata(&u, &st.input, &ctx.token_program(&st.input)));
-            match jupexec::sample(rpc, &mut st, &sizes, &u, u_src, &sol_wallet, &ctx, tables, &bh, &pre).await {
+            match jupexec::sample(&rpc, &mut st, &sizes, &u, u_src, &b.sol_wallet, &ctx, &b.tables, &bh, &pre).await {
                 Ok(()) if !st.samples.is_empty() => {
                     sampled.push(json!({"label": st.label, "pool": st.pool, "variant": jupexec::swap_name(&st.swap), "input": st.input, "output": st.output, "samples": st.samples.len(), "cu": st.cu, "partial": st.sample_error}));
                     venues.push(Box::new(st));
                 }
-                Ok(()) => sampled.push(json!({"label": st.label, "pool": st.pool, "variant": jupexec::swap_name(&st.swap), "samples": 0, "error": st.sample_error})),
-                Err(e) => sampled.push(json!({"label": st.label, "pool": st.pool, "error": format!("{e:#}")})),
+                Ok(()) => {
+                    if st.samples.is_empty() {
+                        b.failed.insert(k, now_s());
+                    }
+                    sampled.push(json!({"label": st.label, "pool": st.pool, "variant": jupexec::swap_name(&st.swap), "samples": 0, "error": st.sample_error}))
+                }
+                Err(e) => {
+                    b.failed.insert(k, now_s());
+                    sampled.push(json!({"label": st.label, "pool": st.pool, "error": format!("{e:#}")}))
+                }
             }
         }
     }
     let t1 = Instant::now();
     let mut router = Router::new(&venues, &ctx);
-    router.max_legs = max_legs;
-    let mut route = router.route(&input, &output, amount, mids);
+    router.max_legs = b.max_legs;
+    let mut route = router.route(&input, &output, amount, &mids);
     let route_ms = t1.elapsed().as_millis() as u64;
     // executor curves are interpolated between samples: measure the first-hop executor legs at the amounts
     // the router chose, then route once more with those points
@@ -532,9 +634,9 @@ async fn run_trade(
             let mut one = st.clone();
             let (bh, _) = rpc.latest_blockhash().await?;
             let u = fresh_user();
-            let pre = fund_ixs(&sol_wallet, &holder, holder_src, &u, &input, &ctx, a);
+            let pre = fund_ixs(&b.sol_wallet, &holder, holder_src, &u, &input, &ctx, a);
             let u_src = holder_src.map(|_| router_sol::pubkey::ata(&u, &input, &ctx.token_program(&input)));
-            if jupexec::sample(rpc, &mut one, &[a], &u, u_src, &sol_wallet, &ctx, tables, &bh, &pre).await.is_ok() {
+            if jupexec::sample(&rpc, &mut one, &[a], &u, u_src, &b.sol_wallet, &ctx, &b.tables, &bh, &pre).await.is_ok() {
                 if let Some(p) = one.samples.first() {
                     points.push((vi, *p));
                 }
@@ -546,8 +648,8 @@ async fn run_trade(
             venues[vi].add_sample(x, y);
         }
         let mut router = Router::new(&venues, &ctx);
-        router.max_legs = max_legs;
-        if let Some(r2) = router.route(&input, &output, amount, mids) {
+        router.max_legs = b.max_legs;
+        if let Some(r2) = router.route(&input, &output, amount, &mids) {
             route = Some(r2);
         }
     }
@@ -557,44 +659,30 @@ async fn run_trade(
     let mut ours_out: u64 = 0;
     if let Some(route) = &route {
         let native_legs: Vec<Pubkey> = route.legs.iter().filter(|l| venues[l.venue].as_jup().is_none()).map(|l| l.pool).collect();
-        tables_for_pools(rpc, &native_legs, alt_seen, tables).await;
+        tables_for_pools(&rpc, &native_legs, &mut b.alt_seen, &mut b.tables).await;
         let (bh, _) = rpc.latest_blockhash().await?;
         let mut opts = BuildOpts::new(user);
-        opts.fee_payer = sol_wallet;
+        opts.fee_payer = b.sol_wallet;
         opts.src_account = src;
-        opts.pre = fund_ixs(&sol_wallet, &holder, holder_src, &user, &input, &ctx, amount);
+        opts.pre = fund_ixs(&b.sol_wallet, &holder, holder_src, &user, &input, &ctx, amount);
         opts.cu_limit = Some(1_400_000);
-        let mut built = build(route, &venues, &ctx, &opts, tables, &bh);
-        // too large for one transaction: fewer legs, then direct pools only
-        let mut r2 = route.clone();
-        for (legs, use_mids) in [(3usize, true), (2, true), (2, false), (1, false)] {
-            if built.is_ok() || legs >= max_legs {
-                if built.is_ok() {
-                    break;
-                }
-                continue;
-            }
-            let mut rr = Router::new(&venues, &ctx);
-            rr.max_legs = legs;
-            rr.max_side = 1;
-            if let Some(r) = rr.route(&input, &output, amount, if use_mids { mids } else { &[] }) {
-                r2 = r;
-                built = build(&r2, &venues, &ctx, &opts, tables, &bh);
-            }
-        }
+        opts.chain = b.chain;
+        opts.templates = b.steps.values().filter(|s| native_pools.contains(&s.pool)).cloned().collect();
+        let (r2, built) = build_fitting(&venues, &ctx, route, &opts, &b.tables, &bh, b.max_legs, &mids);
         match built {
-            Ok(b) => {
+            Ok(bt) => {
                 // our simulation and Jupiter's meta-aggregator quote are taken together
-                let (v, o) = tokio::join!(verify(rpc, &b), jup.order(&input, &output, amount, &[]));
+                let (v, o) = tokio::join!(verify(&rpc, &bt), jup.order(&input, &output, amount, &[]));
                 let mut v = v?;
                 jo_early = Some(o);
-                // second hops: re-size them to what the first hops actually delivered (minus 5 bps), re-simulate
-                let mut b = b;
+                // fixed second hops (routes that could not be chained): re-size them to what the first hops
+                // actually delivered (minus 5 bps), re-simulate
+                let mut bt = bt;
                 let mut resized = false;
-                if v.ok && !b.hop2_spend.is_empty() && v.leftover.iter().any(|x| x.1 > 0) {
+                if v.ok && !bt.chained && !bt.hop2_spend.is_empty() && v.leftover.iter().any(|x| x.1 > 0) {
                     let mut r3 = r2.clone();
-                    for (mid, spent) in &b.hop2_spend {
-                        let left = v.leftover.iter().zip(&b.mid_accounts).find(|(_, acc)| **acc == router_sol::pubkey::ata(&user, mid, &ctx.token_program(mid))).map(|(x, _)| x.1).unwrap_or(0);
+                    for (mid, spent) in &bt.hop2_spend {
+                        let left = v.leftover.iter().zip(&bt.mid_accounts).find(|(_, acc)| **acc == router_sol::pubkey::ata(&user, mid, &ctx.token_program(mid))).map(|(x, _)| x.1).unwrap_or(0);
                         let target = ((*spent + left) as u128 * 9_995 / 10_000) as u64;
                         let planned: u64 = r3.legs.iter().filter(|l| l.hop == 2 && l.input == *mid).map(|l| l.amount_in).sum();
                         if planned == 0 || target <= *spent {
@@ -608,21 +696,31 @@ async fn run_trade(
                     }
                     let mut o2 = opts.clone();
                     o2.exact_hop2 = true;
-                    if let Ok(b2) = build(&r3, &venues, &ctx, &o2, tables, &bh) {
-                        if let Ok(v2) = verify(rpc, &b2).await {
+                    o2.chain = false;
+                    if let Ok(b2) = build(&r3, &venues, &ctx, &o2, &b.tables, &bh) {
+                        if let Ok(v2) = verify(&rpc, &b2).await {
                             if v2.ok && v2.out > v.out {
                                 v = v2;
-                                b = b2;
+                                bt = b2;
                                 resized = true;
                             }
                         }
                     }
                 }
                 ours_out = v.out;
+                let legs: Vec<Value> = bt
+                    .legs
+                    .iter()
+                    .map(|l| {
+                        let mut j = json!(l);
+                        j["exec"] = json!(venues[l.venue].as_jup().is_some());
+                        j
+                    })
+                    .collect();
                 ours = json!({
-                    "expected": b.expected_out, "simulated": v.out, "ok": v.ok, "err": v.err, "cu": v.cu, "slot": v.slot, "hop2_resized": resized,
-                    "tx_bytes": b.size, "accounts": b.accounts, "tables": b.tables.len(), "leftover": v.leftover,
-                    "legs": b.legs, "logs_tail": if v.ok { json!([]) } else { json!(v.logs_tail) },
+                    "expected": bt.expected_out, "simulated": v.out, "ok": v.ok, "err": v.err, "cu": v.cu, "slot": v.slot, "hop2_resized": resized,
+                    "chained": bt.chained, "tx_bytes": bt.size, "accounts": bt.accounts, "tables": bt.tables.len(), "leftover": v.leftover,
+                    "legs": legs, "logs_tail": if v.ok { json!([]) } else { json!(v.logs_tail) },
                     "fetch_ms": fetch_ms, "route_ms": route_ms,
                 });
             }
@@ -632,15 +730,22 @@ async fn run_trade(
         }
     }
 
+    // the other competitor quotes, together, right after our simulation
     let t_after = Instant::now();
-    let jo = match jo_early {
-        Some(o) => o,
-        None => jup.order(&input, &output, amount, &[]).await,
+    let jo_fut = async {
+        match jo_early {
+            Some(o) => o,
+            None => jup.order(&input, &output, amount, &[]).await,
+        }
     };
-    let jb2 = jup.build(&input, &output, amount, &sol_wallet).await;
-    let jd = jup.order(&input, &output, amount, &["metis", "jupiterz", "okx"]).await;
-    let jx = jup.order(&input, &output, amount, &["metis", "jupiterz", "dflow"]).await;
+    let (jo, jb2, jd, jx) = tokio::join!(
+        jo_fut,
+        jup.build(&input, &output, amount, &b.sol_wallet),
+        jup.order(&input, &output, amount, &["metis", "jupiterz", "okx"]),
+        jup.order(&input, &output, amount, &["metis", "jupiterz", "dflow"]),
+    );
     let comp_secs = t_after.elapsed().as_secs_f64();
+    let metis_raw = jb2.as_ref().ok().map(|b| metis_route(&b.raw)).or_else(|| jb.as_ref().ok().map(|b| metis_route(&b.raw)));
     // Metis comparison uses the re-quote taken right after our simulation
     let jb = match jb2 {
         Ok(b) => Ok(b),
@@ -660,17 +765,19 @@ async fn run_trade(
     // on-chain routers only (JupiterZ RFQ market makers excluded)
     let best_onchain = metis.max(dflow_gross).max(okx_gross).max(if jo.as_ref().map(|q| q.router != "jupiterz").unwrap_or(false) { order_gross } else { 0 });
     let summary = format!(
-        "ours {} vs best {} ({}) | vs best-gross {:+.1} bps, vs /order net {:+.1} bps",
+        "ours {} vs best {} ({}) | vs best-gross {:+.1} bps, vs on-chain {:+.1}, vs /order net {:+.1} bps",
         ours_out,
         best_gross,
         jo.as_ref().map(|q| q.router.as_str()).unwrap_or("?"),
         bps(ours_out, best_gross).unwrap_or(f64::NAN),
+        bps(ours_out, best_onchain).unwrap_or(f64::NAN),
         bps(ours_out, order_net).unwrap_or(f64::NAN)
     );
     Ok(json!({
-        "ts": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),
+        "ts": now_s(),
         "slot": ctx.slot, "class": t.class, "symbol": t.symbol, "input": input, "output": output, "usd": usd, "amount_in": amount,
         "user": user, "holder": holder, "pools_considered": venues.len(), "executor_venues": sampled,
+        "harvest_error": harvest_err, "step_checks": checks, "metis_route": metis_raw,
         "ours": ours,
         "jupiter_build": q(&jb.map(|b| b.quote)), "jupiter_order": q(&jo), "dflow": q(&jd), "okx": q(&jx),
         "best_gross": best_gross, "best_net": best_net, "competitor_quote_secs_after_sim": comp_secs,
@@ -682,3 +789,93 @@ async fn run_trade(
     }))
 }
 
+/// Venue check: for every native pool of each pair, both directions and three sizes, compare our quote with
+/// the simulated output of (a) the venue's own swap instruction and (b) the same swap as a one-step
+/// Jupiter `route_v2` built from our step encoding. Exact local math shows as 0 difference.
+async fn venuecheck(b: &mut Bench, out: &mut std::fs::File, toks: &[Tok], prices: &HashMap<Pubkey, f64>) -> Result<()> {
+    let mut pairs: Vec<(Pubkey, Pubkey)> = vec![(ids::WSOL, ids::USDC), (ids::WSOL, ids::USDT), (ids::USDC, ids::USDT)];
+    for t in toks.iter().filter(|t| t.class == "major" || t.class == "trending") {
+        pairs.push((ids::WSOL, t.mint));
+        pairs.push((ids::USDC, t.mint));
+    }
+    let sizes: Vec<f64> = env("CHECK_SIZES", "100,10000,1000000").split(',').filter_map(|s| s.parse().ok()).collect();
+    let mut summary: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
+    let started = Instant::now();
+    let minutes: u64 = env("CHECK_MINUTES", "40").parse()?;
+    'pairs: for (a, c) in pairs {
+        let (venues, ctx) = match b.store.snapshot(&a, &c, &[]).await {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("snapshot {a}/{c}: {e:#}");
+                continue;
+            }
+        };
+        for vi in 0..venues.len() {
+            for (input, output) in [(a, c), (c, a)] {
+                for usd in &sizes {
+                    if started.elapsed().as_secs() > minutes * 60 {
+                        break 'pairs;
+                    }
+                    let Some(px) = prices.get(&input) else { continue };
+                    let dec = ctx.mint(&input).map(|m| m.decimals).unwrap_or(6);
+                    let amount = (usd / px * 10f64.powi(dec as i32)) as u64;
+                    let v = &venues[vi];
+                    let Some(q) = v.quote(&input, amount, &ctx) else { continue };
+                    let (holder, holder_src) = if input == ids::WSOL {
+                        if amount + 50_000_000 > b.sol_lamports {
+                            continue;
+                        }
+                        (b.sol_wallet, None)
+                    } else {
+                        match token_whale(&b.rpc, &input, amount.saturating_add(amount / 20)).await {
+                            Some(w) => (w.owner, Some(w.token_account)),
+                            None => continue,
+                        }
+                    };
+                    let route = Route { input, output, amount_in: amount, expected_out: q, legs: vec![Leg { venue: vi, label: v.label().into(), pool: v.address(), input, output, amount_in: amount, expected_out: q, hop: 1 }] };
+                    tables_for_pools(&b.rpc, &[v.address()], &mut b.alt_seen, &mut b.tables).await;
+                    let mut rec = json!({"mode": "venuecheck", "label": v.label(), "pool": v.address(), "input": input, "output": output, "usd": usd, "amount_in": amount, "quote": q});
+                    for (name, force) in [("native", false), ("route_v2", true)] {
+                        let user = fresh_user();
+                        let (bh, _) = b.rpc.latest_blockhash().await?;
+                        let mut opts = BuildOpts::new(user);
+                        opts.fee_payer = b.sol_wallet;
+                        opts.src_account = holder_src.map(|_| router_sol::pubkey::ata(&user, &input, &ctx.token_program(&input)));
+                        opts.pre = fund_ixs(&b.sol_wallet, &holder, holder_src, &user, &input, &ctx, amount);
+                        opts.cu_limit = Some(1_400_000);
+                        opts.route_v2_always = force;
+                        let r = match build(&route, &venues, &ctx, &opts, &b.tables, &bh) {
+                            Ok(bt) if force && !bt.chained => json!({"skipped": "no route_v2 encoding"}),
+                            Ok(bt) => match verify(&b.rpc, &bt).await {
+                                Ok(vr) => json!({"ok": vr.ok, "out": vr.out, "err": vr.err, "cu": vr.cu, "diff_bps": bps(vr.out, q), "logs": if vr.ok { json!([]) } else { json!(vr.logs_tail) }}),
+                                Err(e) => json!({"error": format!("{e:#}")}),
+                            },
+                            Err(e) => json!({"build_error": format!("{e:#}")}),
+                        };
+                        let e = summary.entry(format!("{} {name}", v.label())).or_default();
+                        e.0 += 1;
+                        if r["ok"].as_bool() == Some(true) {
+                            e.1 += 1;
+                            if r["out"].as_u64() == Some(q) {
+                                e.2 += 1;
+                            }
+                        } else if r.get("skipped").is_none() {
+                            e.3 += 1;
+                        }
+                        rec[name] = r;
+                    }
+                    writeln!(out, "{}", rec)?;
+                    out.flush()?;
+                    eprintln!("check {} {} {}->{} ${usd}: quote {q} native {} route_v2 {}", v.label(), v.address(), &input.to_string()[..4], &output.to_string()[..4], rec["native"]["out"], rec["route_v2"]["out"]);
+                }
+            }
+        }
+    }
+    let mut keys: Vec<&String> = summary.keys().collect();
+    keys.sort();
+    eprintln!("venue check summary (checks, simulated ok, exact, failed):");
+    for k in keys {
+        eprintln!("  {k}: {:?}", summary[k]);
+    }
+    Ok(())
+}

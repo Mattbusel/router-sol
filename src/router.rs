@@ -198,7 +198,7 @@ pub struct Router<'a> {
 
 impl<'a> Router<'a> {
     pub fn new(venues: &'a [Box<dyn Venue>], ctx: &'a Ctx) -> Self {
-        Router { venues, ctx, samples: 24, max_legs: 4, max_side: 2, exec_hop_margin_bps: 5 }
+        Router { venues, ctx, samples: 32, max_legs: 4, max_side: 2, exec_hop_margin_bps: 5 }
     }
 
     fn q(&self, v: usize, input: &Pubkey, x: u64) -> Option<u64> {
@@ -251,9 +251,11 @@ impl<'a> Router<'a> {
                     m += o;
                     legs.push(self.leg(g[i], input, mid, *a, o, 1));
                 }
-                // a first hop priced from samples gets its second hop re-sized after a simulation, with a
-                // margin: route as if that margin is already spent
-                if g.iter().zip(&ga).any(|(v, a)| *a > 0 && self.venues[*v].as_jup().is_some()) {
+                // a first hop priced from samples, when the hops cannot be chained in one route_v2, gets its
+                // second hop re-sized after a simulation with a margin: route as if that margin is spent
+                let chainable = g.iter().all(|v| self.venues[*v].as_jup().is_some() || self.venues[*v].jup_swap(input).is_some())
+                    && h.iter().all(|v| self.venues[*v].as_jup().is_some() || self.venues[*v].jup_swap(mid).is_some());
+                if !chainable && g.iter().zip(&ga).any(|(v, a)| *a > 0 && self.venues[*v].as_jup().is_some()) {
                     m = ((m as u128 * (10_000 - self.exec_hop_margin_bps.min(10_000)) as u128) / 10_000) as u64;
                 }
                 let ha = to_ints(&allocate(hsegs, h.len(), m as f64), m);
@@ -466,6 +468,33 @@ mod tests {
         let a = allocate(&s, 2, 25.0);
         assert_eq!(a, vec![10.0, 15.0]);
         assert_eq!(to_ints(&a, 25), vec![10, 15]);
+    }
+
+    #[test]
+    fn split_matches_brute_force() {
+        // three constant-product pools with different depth and fee: the slope-order split (marginal output
+        // equalised, fees included) equals a brute-force search over a fine grid
+        let pools = [(1_000.0f64, 2_000.0f64, 0.003f64), (400.0, 820.0, 0.0005), (2_500.0, 4_950.0, 0.01)];
+        let f = |i: usize, x: f64| {
+            let (rx, ry, fee) = pools[i];
+            let xin = x * (1.0 - fee);
+            ry * xin / (rx + xin)
+        };
+        let amount = 300.0;
+        let curves: Vec<Curve> = (0..3)
+            .map(|i| hull((1..=400).map(|k| amount * k as f64 / 400.0).map(|x| (x, f(i, x))).collect()))
+            .collect();
+        let a = allocate(&segments(&curves), 3, amount);
+        let ours: f64 = (0..3).map(|i| f(i, a[i])).sum();
+        let mut best = 0.0f64;
+        let n = 300;
+        for i in 0..=n {
+            for j in 0..=(n - i) {
+                let x = [amount * i as f64 / n as f64, amount * j as f64 / n as f64, amount * (n - i - j) as f64 / n as f64];
+                best = best.max((0..3).map(|k| f(k, x[k])).sum());
+            }
+        }
+        assert!(ours >= best * (1.0 - 1e-5), "ours {ours} best {best}");
     }
 
     #[test]

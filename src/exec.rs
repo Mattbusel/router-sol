@@ -4,7 +4,8 @@ use crate::pubkey::{ata, ids, Pubkey};
 use crate::router::{Leg, Route};
 use crate::rpc::Rpc;
 use crate::token::{close_account, create_ata_idempotent, sync_native, system_transfer, token_amount};
-use crate::tx::{compile_v0, pick_tables, set_compute_unit_limit, set_compute_unit_price, unsigned_tx, Instruction, LookupTable, MAX_TX_ACCOUNTS, PACKET_DATA_SIZE};
+use crate::tx::{compile_v0, pick_tables, set_compute_unit_limit, set_compute_unit_price, unsigned_tx, AccountMeta, Instruction, LookupTable, MAX_TX_ACCOUNTS, PACKET_DATA_SIZE};
+use crate::venues::jupexec::{self, JupStep};
 use crate::venues::{Ctx, Venue};
 use anyhow::{bail, Result};
 
@@ -33,11 +34,18 @@ pub struct BuildOpts {
     pub exact_hop2: bool,
     /// Instructions placed first (the benchmark funds a fresh wallet here).
     pub pre: Vec<Instruction>,
+    /// Chain multi-hop routes exactly: all legs become steps of one Jupiter `route_v2` (no deploy, no fee),
+    /// so every second hop spends exactly what its first hops delivered.
+    pub chain: bool,
+    /// Build every route (also direct ones) as one `route_v2` when all legs can be steps (venue checks).
+    pub route_v2_always: bool,
+    /// Jupiter step templates (from /build answers) for native pools without their own step encoding.
+    pub templates: Vec<JupStep>,
 }
 
 impl BuildOpts {
     pub fn new(user: Pubkey) -> Self {
-        BuildOpts { user, fee_payer: user, src_account: None, dst_owner: None, slippage_bps: 50, hop_buffer_bps: 0, wrap_sol: true, unwrap_sol: false, cu_price_micro_lamports: 0, extra: vec![], cu_limit: None, exact_hop2: false, pre: vec![] }
+        BuildOpts { user, fee_payer: user, src_account: None, dst_owner: None, slippage_bps: 50, hop_buffer_bps: 0, wrap_sol: true, unwrap_sol: false, cu_price_micro_lamports: 0, extra: vec![], cu_limit: None, exact_hop2: false, pre: vec![], chain: true, route_v2_always: false, templates: vec![] }
     }
 }
 
@@ -55,6 +63,43 @@ pub struct Built {
     pub cu_limit: u32,
     /// (intermediate mint, amount the second hops spend in total)
     pub hop2_spend: Vec<(Pubkey, u64)>,
+    /// The whole route is one `route_v2` (exact chaining of hops).
+    pub chained: bool,
+}
+
+/// A route leg as a `route_v2` step: executor templates as they are, native venues through their own swap
+/// instruction's accounts (`Venue::jup_swap`). User accounts become the template placeholders.
+pub fn leg_step(v: &dyn Venue, l: &Leg, ctx: &Ctx) -> Option<JupStep> {
+    leg_step_with(v, l, ctx, &[])
+}
+
+/// `leg_step`, falling back to a harvested template of the same pool and direction.
+pub fn leg_step_with(v: &dyn Venue, l: &Leg, ctx: &Ctx, templates: &[JupStep]) -> Option<JupStep> {
+    if let Some(st) = v.as_jup() {
+        return Some(st.clone());
+    }
+    let Some((swap, sentinel)) = v.jup_swap(&l.input) else {
+        return templates.iter().find(|t| t.pool == l.pool && t.input == l.input && t.output == l.output).cloned();
+    };
+    let ixs = v.swap_ixs(&l.input, l.amount_in, 0, &jupexec::USER, &jupexec::SRC, &jupexec::DST, ctx).ok()?;
+    let [ix] = ixs.as_slice() else { return None };
+    let mut slice = vec![AccountMeta::r(ix.program_id)];
+    slice.extend(ix.accounts.iter().cloned());
+    if sentinel {
+        slice.push(AccountMeta::r(jupexec::JUP));
+    }
+    Some(JupStep {
+        label: v.label().to_string(),
+        pool: v.address(),
+        program: ix.program_id,
+        input: l.input,
+        output: l.output,
+        swap,
+        slice,
+        samples: vec![],
+        cu: v.cu_estimate() as u64,
+        sample_error: None,
+    })
 }
 
 fn scale(x: u64, bps: u64) -> u64 {
@@ -96,12 +141,18 @@ pub fn build(route: &Route, venues: &[Box<dyn Venue>], ctx: &Ctx, o: &BuildOpts,
     let mut hop2_spend: Vec<(Pubkey, u64)> = vec![];
     let all_exec = route.legs.iter().all(|l| venues[l.venue].as_jup().is_some());
     let multi_hop = route.legs.iter().any(|l| l.hop == 2);
-    if all_exec && (multi_hop || route.legs.len() > 1) {
+    let steps: Option<Vec<JupStep>> = if (multi_hop && o.chain) || o.route_v2_always { route.legs.iter().map(|l| leg_step_with(venues[l.venue].as_ref(), l, ctx, &o.templates)).collect() } else { None };
+    let chained = steps.is_some() || (all_exec && route.legs.len() > 1);
+    if chained {
         // one route_v2: exact intermediate amounts, one minimum for the whole route
-        let legs: Vec<(&crate::venues::jupexec::JupStep, u64, u8)> = route.legs.iter().map(|l| (venues[l.venue].as_jup().unwrap(), l.amount_in, l.hop)).collect();
+        let owned: Vec<JupStep> = match steps {
+            Some(s) => s,
+            None => route.legs.iter().map(|l| venues[l.venue].as_jup().unwrap().clone()).collect(),
+        };
+        let legs: Vec<(&JupStep, u64, u8)> = owned.iter().zip(&route.legs).map(|(st, l)| (st, l.amount_in, l.hop)).collect();
         min_total = scale(route.expected_out, o.slippage_bps);
-        swaps.push(crate::venues::jupexec::route_instruction(&legs, &route.input, &route.output, route.amount_in, min_total, &user, &src, &dst, ctx));
-        cu += route.legs.iter().map(|l| venues[l.venue].cu_estimate()).sum::<u32>();
+        swaps.push(jupexec::route_instruction(&legs, &route.input, &route.output, route.amount_in, min_total, &user, &src, &dst, ctx));
+        cu += 25_000 + route.legs.iter().map(|l| venues[l.venue].cu_estimate()).sum::<u32>();
     } else {
         // second hops spend a fixed amount: when a first hop into that token is priced from samples (not
         // exact math), leave a buffer so the second hop never asks for more than arrived
@@ -158,8 +209,8 @@ pub fn build(route: &Route, venues: &[Box<dyn Venue>], ctx: &Ctx, o: &BuildOpts,
     if tx.len() > PACKET_DATA_SIZE {
         bail!("transaction is {} bytes (limit {PACKET_DATA_SIZE}); {} accounts, {} static", tx.len(), c.num_accounts, c.static_keys.len());
     }
-    let expected_out: u64 = route.legs.iter().filter(|l| l.output == route.output).map(|l| if l.hop == 2 { scale(l.expected_out, o.hop_buffer_bps) } else { l.expected_out }).sum();
-    Ok(Built { size: tx.len(), tx, out_account: dst, mid_accounts, min_out: min_total, expected_out, legs: route.legs.clone(), tables: c.tables_used, accounts: c.num_accounts, cu_limit, hop2_spend })
+    let expected_out: u64 = route.legs.iter().filter(|l| l.output == route.output).map(|l| if l.hop == 2 && !chained { scale(l.expected_out, o.hop_buffer_bps) } else { l.expected_out }).sum();
+    Ok(Built { size: tx.len(), tx, out_account: dst, mid_accounts, min_out: min_total, expected_out, legs: route.legs.clone(), tables: c.tables_used, accounts: c.num_accounts, cu_limit, hop2_spend, chained })
 }
 
 #[derive(Clone, Debug, serde::Serialize)]

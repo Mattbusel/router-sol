@@ -502,6 +502,10 @@ impl Venue for Dlmm {
     fn clone_box(&self) -> Box<dyn Venue> {
         Box::new(self.clone())
     }
+    fn jup_swap(&self, _input: &Pubkey) -> Option<(Vec<u8>, bool)> {
+        // MeteoraDlmmSwapV2 { RemainingAccountsInfo { slices: [] } }: swap2 accounts, bin arrays, JUP6
+        Some((vec![75, 0, 0, 0, 0], true))
+    }
 }
 
 pub async fn discover(rpc: &Rpc, a: &Pubkey, b: &Pubkey) -> Result<Vec<Box<dyn Venue>>> {

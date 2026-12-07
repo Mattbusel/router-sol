@@ -98,13 +98,15 @@ fn nonce() -> u128 {
     x
 }
 
-/// Variants with a per-swap id: replay protection, so each use gets a fresh one.
+/// Variants with a per-swap id: replay protection, so each use gets a fresh one. (Scorch's u128 is not an
+/// id: it carries the pool's parameters, and a random value fails with InvalidInstructionData, so it is
+/// kept as harvested.)
 fn with_fresh_ids(swap: &[u8]) -> Vec<u8> {
     let mut s = swap.to_vec();
-    match swap_name(swap).as_str() {
-        "Scorch" | "ScorchV2" if s.len() >= 17 => s[1..17].copy_from_slice(&nonce().to_le_bytes()),
-        "HumidiFi" | "HumidiFiV2" if s.len() >= 9 => s[1..9].copy_from_slice(&(nonce() as u64).to_le_bytes()),
-        _ => {}
+    if let "HumidiFi" | "HumidiFiV2" = swap_name(swap).as_str() {
+        if s.len() >= 9 {
+            s[1..9].copy_from_slice(&(nonce() as u64).to_le_bytes());
+        }
     }
     s
 }

@@ -314,6 +314,10 @@ impl Venue for Whirlpool {
     fn clone_box(&self) -> Box<dyn Venue> {
         Box::new(self.clone())
     }
+    fn jup_swap(&self, input: &Pubkey) -> Option<(Vec<u8>, bool)> {
+        // WhirlpoolSwapV2 { a_to_b, Some(RemainingAccountsInfo { slices: [SupplementalTickArrays x 3] }) }
+        Some((vec![47, (*input == self.mint_a) as u8, 1, 1, 0, 0, 0, 6, 3], false))
+    }
 }
 
 pub async fn discover(rpc: &Rpc, a: &Pubkey, b: &Pubkey) -> Result<Vec<Box<dyn Venue>>> {

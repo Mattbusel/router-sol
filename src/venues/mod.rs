@@ -1,6 +1,7 @@
 //! Venue adapters. Each one decodes on-chain pool state, quotes with the program's own integer math,
 //! and builds the program's own swap instruction (no router program in between).
 
+pub mod clmm_math;
 pub mod damm;
 pub mod dlmm;
 pub mod jupexec;
@@ -62,6 +63,12 @@ pub trait Venue: Send + Sync {
     }
     /// Add a simulated (amount_in, amount_out) point (executor venues only).
     fn add_sample(&mut self, _x: u64, _y: u64) {}
+    /// This venue's swap as a step of Jupiter's `route_v2` (used to chain hops exactly): the `Swap` enum
+    /// bytes, and whether the step's accounts end with a JUP6 terminator. The accounts are the venue's own
+    /// swap instruction's, in order, after its program id.
+    fn jup_swap(&self, _input: &Pubkey) -> Option<(Vec<u8>, bool)> {
+        None
+    }
 }
 
 impl Clone for Box<dyn Venue> {

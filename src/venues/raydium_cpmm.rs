@@ -200,6 +200,10 @@ impl Venue for RaydiumCpmm {
     fn clone_box(&self) -> Box<dyn Venue> {
         Box::new(self.clone())
     }
+    fn jup_swap(&self, _input: &Pubkey) -> Option<(Vec<u8>, bool)> {
+        // RaydiumCP: the swap_base_input accounts
+        Some((vec![46], false))
+    }
 }
 
 pub async fn discover(rpc: &Rpc, a: &Pubkey, b: &Pubkey) -> Result<Vec<Box<dyn Venue>>> {
